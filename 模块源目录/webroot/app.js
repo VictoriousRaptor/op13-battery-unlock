@@ -640,11 +640,22 @@
       actBtn.onclick = openReconSheet;
     } else if (!cfg.enabled || st.active_mode === "factory") {
       circle.className = "status-circle warn";
-      $("heroTitle").textContent = "原厂模式";
-      $("heroSub").textContent = dev.display_name + " · 未施加解容";
-      $("heroDesc").textContent = "已交还原厂动态管理，点击右侧可重新启用。";
-      actBtn.textContent = "启用解容";
-      actBtn.onclick = doEnableFromFactory;
+      if (st.hw_dirty || st.policy_applied) {
+        var pending = [];
+        if (st.hw_dirty) pending.push("芯片未恢复原厂");
+        if (st.policy_applied) pending.push("设备策略未恢复");
+        $("heroTitle").textContent = "待完成恢复";
+        $("heroSub").textContent = pending.join(" · ");
+        $("heroDesc").textContent = "请先完成恢复原厂，再重新启用解容。";
+        actBtn.textContent = "恢复原厂";
+        actBtn.onclick = promptRestore;
+      } else {
+        $("heroTitle").textContent = "原厂模式";
+        $("heroSub").textContent = dev.display_name + " · 未施加解容";
+        $("heroDesc").textContent = "已交还原厂动态管理，点击右侧可重新启用。";
+        actBtn.textContent = "启用解容";
+        actBtn.onclick = doEnableFromFactory;
+      }
     } else {
       var degraded = !!st.degraded_reason;
       circle.className = degraded ? "status-circle warn" : "status-circle ok";
@@ -910,15 +921,17 @@
     var isKo = !!(lastData && lastData.state && lastData.state.ko_loaded);
     var vnow = lastData && lastData.battery ? lastData.battery.vbat_now_mv : null;
     var orig = lastData && lastData.state ? lastData.state.hw_orig_mv : 0;
-    var needMv = orig > 0 ? (orig + 50) : 3150;
+    var needMv = orig + 50;
     var warnHtml = isDirty
       ? ("<p>将自动把电量计空电点写回原厂值" +
          (orig > 0 ? ("（<b>" + orig + " mV</b>）") : "") +
-         "，卸载内核模块并清除全部覆写，无需重启。</p>" +
-         (vnow && orig && vnow < needMv
-           ? "<p style='color:var(--coui-amber)'>⚠️ 当前单芯电压 " + vnow + " mV 偏低，建议先充至 >" + needMv + " mV 再回写芯片。</p>"
-           : ""))
+         "，卸载内核模块并清除全部覆写，无需重启。</p>")
       : ("<p>将立即清除全部电压覆写" + (isKo ? "、卸载内核模块" : "") + "并恢复系统原厂策略，卸载后零文件残留。</p>");
+    if (isDirty && vnow == null) {
+      warnHtml += "<p style='color:var(--coui-amber)'>⚠️ 无法读取当前电池电压，无法确认安全回写阈值，恢复将被安全拦截。</p>";
+    } else if (isDirty && orig > 0 && vnow < needMv) {
+      warnHtml += "<p style='color:var(--coui-amber)'>⚠️ 当前单芯电压 " + vnow + " mV 偏低，建议先充至 >" + needMv + " mV 再回写芯片。</p>";
+    }
 
     openSheet("恢复原厂状态", warnHtml, [
       { label: "取消", cls: "coui-sheet-cancel" },

@@ -5,6 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +29,7 @@ extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Tm {
     tm_sec: i32,
@@ -94,6 +96,7 @@ pub struct SysEnv {
     pub ko_param_dir: PathBuf,
     pub oplus_mms_gauge_sysfs: PathBuf,
     pub osrelease_file: PathBuf,
+    #[cfg(test)]
     pub policy_xml: PathBuf,
     pub lock_file: PathBuf,
     pub fcc_cache_file: PathBuf,
@@ -115,6 +118,7 @@ impl SysEnv {
                 "/sys/devices/platform/soc/soc:oplus,mms_gauge/oplus_mms/gauge",
             ),
             osrelease_file: PathBuf::from("/proc/sys/kernel/osrelease"),
+            #[cfg(test)]
             policy_xml: PathBuf::from("/data/system/oplus_devicepolicy_data_customize.xml"),
             lock_file: PathBuf::from("/dev/.uvctl.lock"),
             fcc_cache_file: PathBuf::from("/dev/.uvctl.fcc_cache"),
@@ -166,12 +170,13 @@ pub fn read_i64(path: &Path) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
-/// Atomically write content to `path` (`.tmp.<pid>` + `sync_all` + `rename` + `chmod`).
+/// Atomically write content to `path`, syncing the file and, on Linux, its parent directory.
 pub fn write_atomic(path: &Path, content: &str, mode: u32) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("mkdir {} failed: {}", parent.display(), e))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
     let pid = std::process::id();
     let tmp = path.with_file_name(format!(
         ".{}.tmp.{}",
@@ -183,18 +188,18 @@ pub fn write_atomic(path: &Path, content: &str, mode: u32) -> Result<(), String>
             .map_err(|e| format!("create {} failed: {}", tmp.display(), e))?;
         f.write_all(content.as_bytes())
             .map_err(|e| format!("write {} failed: {}", tmp.display(), e))?;
-        let _ = f.sync_all();
+        f.sync_all()
+            .map_err(|e| format!("sync {} failed: {e}", tmp.display()))?;
     }
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {} -> {} failed: {}", tmp.display(), path.display(), e)
     })?;
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    #[cfg(target_os = "linux")]
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("sync directory {} failed: {e}", parent.display()))?;
     Ok(())
 }
 
@@ -479,126 +484,230 @@ pub fn bind_real_soc(env: &SysEnv) -> Result<(), String> {
     }
 }
 
+pub fn decode_policy_parcel(text: &str) -> Option<PolicyOrigState> {
+    let mut lines = text.lines().skip_while(|line| !line.contains("Parcel("));
+    let (_, first) = lines.next()?.split_once("Parcel(")?;
+    let mut words = Vec::new();
+    for line in std::iter::once(first).chain(lines) {
+        let line = line.split_once('\'').map_or(line, |(data, _)| data);
+        let line = match line.trim_start().split_once(':') {
+            Some((offset, data))
+                if offset.strip_prefix("0x").is_some_and(|hex| {
+                    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                }) =>
+            {
+                data
+            }
+            _ => line,
+        };
+        for word in line.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')')) {
+            if word.len() == 8 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+                words.push(u32::from_str_radix(word, 16).ok()?);
+            }
+        }
+    }
+    match words.as_slice() {
+        [0, 0xffff_ffff] => Some(PolicyOrigState::Absent),
+        [0, 4, 0x0072_0074, 0x0065_0075, 0] => Some(PolicyOrigState::True),
+        [0, 5, 0x0061_0066, 0x0073_006c, 0x0000_0065] => Some(PolicyOrigState::False),
+        _ => None,
+    }
+}
+
+pub fn extract_legacy_policy_key_from_xml(xml: &str, key: &str) -> Option<PolicyOrigState> {
+    // Check the shape of the legacy XML before treating a missing key as absent.
+    let mut rest = xml.trim_start_matches('\u{feff}').trim_start();
+    if let Some(declaration) = rest.strip_prefix("<?xml ") {
+        rest = declaration.split_once("?>")?.1;
+    }
+    let mut root_seen = false;
+    let mut open_tags = Vec::new();
+    while let Some((text, after_lt)) = rest.split_once('<') {
+        if open_tags.is_empty() && !text.trim().is_empty() {
+            return None;
+        }
+        if let Some(comment) = after_lt.strip_prefix("!--") {
+            let (body, tail) = comment.split_once("-->")?;
+            if body.contains(key) {
+                return None;
+            }
+            rest = tail;
+            continue;
+        }
+        let (tag, tail) = after_lt.split_once('>')?;
+        if tag.contains('<') {
+            return None;
+        }
+        if let Some(closing) = tag.strip_prefix('/') {
+            if open_tags.pop()? != closing.trim_end() {
+                return None;
+            }
+        } else {
+            let name = tag.trim_end_matches('/').split_whitespace().next()?;
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':') {
+                return None;
+            }
+            if open_tags.is_empty() && std::mem::replace(&mut root_seen, true) {
+                return None;
+            }
+            if !tag.ends_with('/') {
+                open_tags.push(name);
+            }
+        }
+        rest = tail;
+    }
+    if !root_seen || !open_tags.is_empty() || !rest.trim().is_empty() {
+        return None;
+    }
+
+    let mut hits = xml.lines().filter(|line| line.contains(key));
+    let Some(line) = hits.next() else {
+        return Some(PolicyOrigState::Absent);
+    };
+    if hits.next().is_some() {
+        return None;
+    }
+
+    let element_tag = format!("<{key}>");
+    let name_attr = format!("name=\"{key}\"");
+    if line.matches(element_tag.as_str()).count() + line.matches(name_attr.as_str()).count() != 1 {
+        return None;
+    }
+    for value in [PolicyOrigState::True, PolicyOrigState::False] {
+        let text = value.as_str();
+        let element = format!("{element_tag}{text}</{key}>");
+        let boolean = format!("<boolean {name_attr} value=\"{text}\"");
+        if line.contains(element.as_str())
+            || line
+                .split_once(boolean.as_str())
+                .is_some_and(|(_, tail)| tail.trim_start().starts_with("/>"))
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+const POLICY_TRANSACTION_TOO_LARGE: &str = "oplusdevicepolicy Transaction too large";
+
+fn call_policy_service(su: &str, cmd: &str) -> Result<String, String> {
+    let out = Command::new(su)
+        .args(["1000", "-c", cmd])
+        .output()
+        .map_err(|e| format!("oplusdevicepolicy exec failed: {e}"))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if text.contains("Transaction too large") {
+        return Err(POLICY_TRANSACTION_TOO_LARGE.to_string());
+    }
+    if out.status.success() && text.contains("Parcel(") && !text.contains("Exception") {
+        Ok(text)
+    } else {
+        Err(format!(
+            "oplusdevicepolicy call failed ({cmd}): {}",
+            text.trim().chars().take(80).collect::<String>()
+        ))
+    }
+}
+
+fn probe_super_ps_policy(su: &str) -> Result<String, String> {
+    call_policy_service(
+        su,
+        &format!("service call oplusdevicepolicy 4 s16 {POLICY_KEY} i32 1"),
+    )
+}
+
+fn policy_from_probe(text: &str) -> Result<PolicyOrigState, String> {
+    decode_policy_parcel(text).ok_or_else(|| "oplusdevicepolicy unreadable policy value".to_string())
+}
+
+fn read_super_ps_policy_key(su: &str) -> Result<PolicyOrigState, String> {
+    policy_from_probe(&probe_super_ps_policy(su)?)
+}
+
+fn write_super_ps_policy_key(su: &str, target: PolicyOrigState) -> Result<(), String> {
+    let value = target.as_str();
+    let cmd = format!("service call oplusdevicepolicy 1 s16 {POLICY_KEY} s16 {value} i32 1");
+    call_policy_service(su, &cmd)?;
+    let actual = read_super_ps_policy_key(su)?;
+    if actual != target {
+        return Err(format!(
+            "oplusdevicepolicy readback mismatch (got={},expect={value})",
+            actual.as_str()
+        ));
+    }
+    Ok(())
+}
+
+fn read_legacy_policy_backup(env: &SysEnv) -> Result<PolicyOrigState, String> {
+    let xml = fs::read_to_string(env.policy_backup_file())
+        .map_err(|e| format!("read legacy policy backup failed: {e}"))?;
+    extract_legacy_policy_key_from_xml(&xml, POLICY_KEY)
+        .ok_or_else(|| "cannot determine original key from legacy policy backup".to_string())
+}
+
 pub fn apply_super_ps_policy(env: &SysEnv, state: &mut RuntimeState) -> Result<(), String> {
     if env.dry_run {
         state.policy_applied = true;
         return Ok(());
     }
     let su = find_cmd("su");
-    let probe_cmd = format!("service call oplusdevicepolicy 4 s16 {} i32 1", POLICY_KEY);
-    let mut ready = false;
+    let mut probe = None;
     for _ in 0..25 {
-        let out = Command::new(&su)
-            .args(["1000", "-c", &probe_cmd])
-            .output()
-            .ok();
-        if let Some(o) = out {
-            let txt = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            if txt.contains("Parcel") && !txt.contains("Exception") {
-                ready = true;
+        match probe_super_ps_policy(&su) {
+            Ok(text) => {
+                probe = Some(text);
                 break;
             }
-            if txt.contains("Transaction too large") {
-                return Err("oplusdevicepolicy Transaction too large".to_string());
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    if !ready {
-        return Err("oplusdevicepolicy service timeout".to_string());
-    }
-
-    // Back up original policy XML before mutating (if not already backed up)
-    let mut next_orig = state.policy_orig;
-    if !state.policy_applied {
-        if env.policy_xml.is_file() {
-            let data = fs::read(&env.policy_xml)
-                .map_err(|e| format!("read original policy xml failed: {}", e))?;
-            if let Some(p) = env.policy_backup_file().parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            fs::write(env.policy_backup_file(), data)
-                .map_err(|e| format!("backup policy xml failed: {}", e))?;
-            let _ = fs::set_permissions(env.policy_backup_file(), fs::Permissions::from_mode(0o600));
-            next_orig = PolicyOrigState::Existed;
-        } else {
-            next_orig = PolicyOrigState::Absent;
+            Err(e) if e == POLICY_TRANSACTION_TOO_LARGE => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
         }
     }
+    let probe = probe.ok_or_else(|| "oplusdevicepolicy service timeout".to_string())?;
 
-    let set_cmd = format!(
-        "service call oplusdevicepolicy 1 s16 {} s16 true i32 1",
-        POLICY_KEY
-    );
-    let out = Command::new(&su)
-        .args(["1000", "-c", &set_cmd])
-        .output()
-        .map_err(|e| format!("oplusdevicepolicy exec failed: {}", e))?;
-    let txt = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() && txt.contains("Parcel") && !txt.contains("Exception") {
-        state.policy_orig = next_orig;
-        state.policy_applied = true;
-        Ok(())
+    let next_orig = if state.policy_orig == PolicyOrigState::LegacyExisted {
+        read_legacy_policy_backup(env)?
+    } else if !state.policy_applied {
+        policy_from_probe(&probe)?
     } else {
-        Err(format!(
-            "oplusdevicepolicy set true failed: {}",
-            txt.trim().chars().take(80).collect::<String>()
-        ))
-    }
+        state.policy_orig
+    };
+    write_super_ps_policy_key(&su, PolicyOrigState::True)?;
+    state.policy_orig = next_orig;
+    state.policy_applied = true;
+    // Keep any legacy backup until restore so it survives failure to persist state.conf.
+    Ok(())
 }
 
-pub fn restore_super_ps_policy(env: &SysEnv, state: &mut RuntimeState) {
-    if env.dry_run {
-        state.policy_applied = false;
-        state.policy_orig = PolicyOrigState::None;
-        return;
-    }
-    // 1. Ask system_server to clear runtime policy FIRST so it doesn't recreate/overwrite XML afterwards
-    let su = find_cmd("su");
-    let cmd = format!(
-        "service call oplusdevicepolicy 1 s16 {} s16 false i32 1",
-        POLICY_KEY
-    );
-    let _ = Command::new(&su)
-        .args(["1000", "-c", &cmd])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+pub fn restore_super_ps_policy(env: &SysEnv, state: &mut RuntimeState) -> Result<(), String> {
+    let orig = match state.policy_orig {
+        PolicyOrigState::LegacyExisted => read_legacy_policy_backup(env)?,
+        PolicyOrigState::None if !state.policy_applied && !env.dry_run => return Ok(()),
+        PolicyOrigState::None => PolicyOrigState::False,
+        orig => orig,
+    };
 
-    // 2. Restore original XML or remove newly-created XML cleanly
-    match state.policy_orig {
-        PolicyOrigState::Existed => {
-            let bak = env.policy_backup_file();
-            if bak.is_file() {
-                if let Ok(data) = fs::read(&bak) {
-                    if fs::write(&env.policy_xml, data).is_ok() {
-                        let _ = fs::set_permissions(&env.policy_xml, fs::Permissions::from_mode(0o600));
-                        let _ = Command::new(find_cmd("chown"))
-                            .args(["system:system", &env.policy_xml.to_string_lossy()])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                        let _ = fs::remove_file(&bak);
-                    }
-                }
-            }
+    if !env.dry_run {
+        let su = find_cmd("su");
+        let cur = read_super_ps_policy_key(&su)?;
+        // Binder has no delete operation. An absent original key falls back to false.
+        let target = if orig == PolicyOrigState::Absent {
+            PolicyOrigState::False
+        } else {
+            orig
+        };
+        if cur != orig && cur != target {
+            write_super_ps_policy_key(&su, target)?;
         }
-        PolicyOrigState::Absent => {
-            let _ = fs::remove_file(&env.policy_xml);
-        }
-        PolicyOrigState::None => {}
     }
+
     state.policy_applied = false;
     state.policy_orig = PolicyOrigState::None;
+    let _ = fs::remove_file(env.policy_backup_file());
+    Ok(())
 }
 
 pub fn legacy_uv2800_ko_loaded() -> bool {
@@ -795,6 +904,117 @@ mod tests {
     }
 
     #[test]
+    fn policy_parcel_decodes_only_known_values() {
+        assert_eq!(
+            decode_policy_parcel("Result: Parcel(00000000 FFFFFFFF '........')"),
+            Some(PolicyOrigState::Absent)
+        );
+        assert_eq!(
+            decode_policy_parcel("Result: Parcel(00000000 00000004 00720074 00650075 00000000)"),
+            Some(PolicyOrigState::True)
+        );
+        assert_eq!(
+            decode_policy_parcel(
+                "Ignored prefix 12345678\nResult: Parcel(\n\
+                 0x00000000: 00000000 00000005 00610066 0073006C '00000000'\n\
+                 0x00000010: 00000065 'ffffFFFF'\n)"
+            ),
+            Some(PolicyOrigState::False)
+        );
+        for invalid in [
+            "00000000 ffffffff",
+            "Parcel(00000001 ffffffff)",
+            "Parcel(00000000 00000004 00720074 00650075)",
+            "Parcel(00000000 00000004 00720074 00650075 00000001)",
+            "Parcel(00000000 ffffffff 00000000)",
+            "Parcel(00000000 fffffffg)",
+        ] {
+            assert_eq!(decode_policy_parcel(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn legacy_policy_xml_extracts_only_unambiguous_key() {
+        for (xml, expected) in [
+            ("<policies><key>true</key></policies>", Some(PolicyOrigState::True)),
+            ("<key>false</key>", Some(PolicyOrigState::False)),
+            (
+                "<boolean name=\"key\" value=\"true\"/>",
+                Some(PolicyOrigState::True),
+            ),
+            (
+                "<boolean name=\"key\" value=\"false\" \t/>",
+                Some(PolicyOrigState::False),
+            ),
+            (
+                "<?xml version=\"1.0\"?>\n<policies><other>true</other></policies>",
+                Some(PolicyOrigState::Absent),
+            ),
+            ("<policies>\n<key>true</key>\n<key>false</key>\n</policies>", None),
+            ("<policies><key>true</key><key>true</key></policies>", None),
+            (
+                "<policies><key>true</key><boolean name=\"key\" value=\"false\"/></policies>",
+                None,
+            ),
+            ("<policies><key>unknown</key></policies>", None),
+            ("<policies><!-- <key>true</key> --></policies>", None),
+            ("<policies><key>true</policies>", None),
+            ("<policies>", None),
+            ("truncated xml", None),
+        ] {
+            assert_eq!(extract_legacy_policy_key_from_xml(xml, "key"), expected, "{xml}");
+        }
+        assert_eq!(
+            extract_legacy_policy_key_from_xml("<t>true</t>", "t"),
+            Some(PolicyOrigState::True)
+        );
+    }
+
+    #[test]
+    fn dry_run_policy_restore_validates_legacy_backup_and_preserves_system_xml() {
+        let mut env = SysEnv::live(mk_tmp("policy_restore"));
+        env.dry_run = true;
+        env.policy_xml = env.mod_dir.join("policy.xml");
+        let system_xml = "<policies><other>true</other></policies>";
+        fs::write(&env.policy_xml, system_xml).unwrap();
+
+        let mut state = RuntimeState {
+            policy_orig: PolicyOrigState::LegacyExisted,
+            policy_applied: true,
+            ..RuntimeState::default()
+        };
+        let backup = env.policy_backup_file();
+        assert!(restore_super_ps_policy(&env, &mut state).is_err());
+        assert!(state.policy_applied);
+        assert_eq!(state.policy_orig, PolicyOrigState::LegacyExisted);
+        assert!(!backup.exists());
+
+        let corrupt = "<policies>";
+        fs::write(&backup, corrupt).unwrap();
+        assert!(restore_super_ps_policy(&env, &mut state).is_err());
+        assert!(state.policy_applied);
+        assert_eq!(state.policy_orig, PolicyOrigState::LegacyExisted);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), corrupt);
+        assert_eq!(fs::read_to_string(&env.policy_xml).unwrap(), system_xml);
+
+        fs::write(&backup, format!("<{POLICY_KEY}>false</{POLICY_KEY}>")).unwrap();
+        restore_super_ps_policy(&env, &mut state).unwrap();
+        assert!(!state.policy_applied);
+        assert_eq!(state.policy_orig, PolicyOrigState::None);
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(&env.policy_xml).unwrap(), system_xml);
+
+        state.policy_orig = PolicyOrigState::Absent;
+        state.policy_applied = true;
+        restore_super_ps_policy(&env, &mut state).unwrap();
+        assert!(!state.policy_applied);
+        assert_eq!(state.policy_orig, PolicyOrigState::None);
+        assert_eq!(fs::read_to_string(&env.policy_xml).unwrap(), system_xml);
+
+        let _ = fs::remove_dir_all(&env.mod_dir);
+    }
+
+    #[test]
     fn write_atomic_flock_and_display_fcc_cache() {
         let root = mk_tmp("basic");
         let f = root.join("sub/test.conf");
@@ -803,6 +1023,7 @@ mod tests {
 
         let lock_p = root.join("uvctl.lock");
         let g1 = FlockGuard::try_acquire(&lock_p).unwrap();
+        #[cfg(target_os = "linux")]
         assert!(FlockGuard::try_acquire(&lock_p).is_err());
         drop(g1);
         assert!(FlockGuard::try_acquire(&lock_p).is_ok());

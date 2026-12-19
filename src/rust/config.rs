@@ -118,7 +118,9 @@ pub enum PolicyOrigState {
     #[default]
     None,
     Absent,
-    Existed,
+    False,
+    True,
+    LegacyExisted,
 }
 
 impl PolicyOrigState {
@@ -126,14 +128,18 @@ impl PolicyOrigState {
         match self {
             PolicyOrigState::None => "none",
             PolicyOrigState::Absent => "absent",
-            PolicyOrigState::Existed => "existed",
+            PolicyOrigState::False => "false",
+            PolicyOrigState::True => "true",
+            PolicyOrigState::LegacyExisted => "existed",
         }
     }
 
     pub fn from_str_loose(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "absent" => PolicyOrigState::Absent,
-            "existed" => PolicyOrigState::Existed,
+            "false" => PolicyOrigState::False,
+            "true" => PolicyOrigState::True,
+            "existed" => PolicyOrigState::LegacyExisted,
             _ => PolicyOrigState::None,
         }
     }
@@ -273,7 +279,7 @@ mod tests {
             hw_dirty: true,
             hw_orig_mv: 3100,
             hw_written_mv: 2540,
-            policy_orig: PolicyOrigState::Existed,
+            policy_orig: PolicyOrigState::True,
             policy_applied: true,
             active_mode: "b".to_string(),
             degraded_reason: "ko_err#1".to_string(),
@@ -283,5 +289,19 @@ mod tests {
         assert_eq!(RuntimeState::load(&sp), st);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_original_state_roundtrip_including_legacy() {
+        for (serialized, original) in [
+            ("none", PolicyOrigState::None),
+            ("absent", PolicyOrigState::Absent),
+            ("false", PolicyOrigState::False),
+            ("true", PolicyOrigState::True),
+            ("existed", PolicyOrigState::LegacyExisted),
+        ] {
+            assert_eq!(original.as_str(), serialized);
+            assert_eq!(PolicyOrigState::from_str_loose(serialized), original);
+        }
     }
 }

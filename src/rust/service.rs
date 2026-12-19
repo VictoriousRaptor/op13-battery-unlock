@@ -224,14 +224,14 @@ fn check_voltage_safe_for_raise(
     if allow_low_volt {
         return Ok(());
     }
-    if let Some(vnow) = read_battery_voltage_mv(env) {
-        if vnow < target_orig_mv + 50 {
-            return Err(format!(
-                "vbat_too_low_for_hw_restore(now={}mV,need>={}mV)",
-                vnow,
-                target_orig_mv + 50
-            ));
-        }
+    let vnow = read_battery_voltage_mv(env)
+        .ok_or_else(|| "vbat_unknown_for_hw_restore".to_string())?;
+    if vnow < target_orig_mv + 50 {
+        return Err(format!(
+            "vbat_too_low_for_hw_restore(now={}mV,need>={}mV)",
+            vnow,
+            target_orig_mv + 50
+        ));
     }
     Ok(())
 }
@@ -254,7 +254,6 @@ fn try_restore_hardware_term_volt(
     if env.dry_run {
         state.hw_dirty = false;
         state.hw_written_mv = 0;
-        let _ = fs::remove_file(RESCUE_PENDING_PATH);
         return Ok(true);
     }
 
@@ -262,18 +261,22 @@ fn try_restore_hardware_term_volt(
     if env.ko_loaded() {
         fs::write(env.ko_param_dir.join("resume"), "0\n")
             .map_err(|e| format!("ko_resume_disable_failed: {}", e))?;
-        if ko_adsp_read(env).is_none() {
+        let mut cur = ko_adsp_read(env);
+        if cur.is_none() {
             trigger_ddrc_dev_capture(env);
             thread::sleep(Duration::from_millis(400));
+            cur = ko_adsp_read(env);
         }
-        if let Ok(rb) = ko_adsp_write(env, orig) {
-            if rb == Some(orig) {
-                state.hw_dirty = false;
-                state.hw_written_mv = 0;
-                let _ = fs::remove_file(RESCUE_PENDING_PATH);
-                append_log(env, &format!("hw term_volt restored via ko to {} mV", orig), true);
-                return Ok(true);
-            }
+        if cur == Some(orig) || ko_adsp_write(env, orig).is_ok_and(|rb| rb == Some(orig)) {
+            state.hw_dirty = false;
+            state.hw_written_mv = 0;
+            let _ = fs::remove_file(RESCUE_PENDING_PATH);
+            append_log(
+                env,
+                &format!("hw term_volt verified via ko at {orig} mV"),
+                true,
+            );
+            return Ok(true);
         }
     }
 
@@ -284,6 +287,16 @@ fn try_restore_hardware_term_volt(
         if applied {
             thread::sleep(Duration::from_millis(600));
             force_clear(&env.vot_dir, VOT_GAUGE_TERM)?;
+            let readback = if env.ko_loaded() {
+                ko_adsp_read(env)
+            } else {
+                None
+            };
+            if let Some(v) = readback.filter(|&v| v != orig) {
+                return Err(format!(
+                    "hw_restore_readback_mismatch(got={v}mV,expect={orig}mV)"
+                ));
+            }
             state.hw_dirty = false;
             state.hw_written_mv = 0;
             let _ = fs::remove_file(RESCUE_PENDING_PATH);
@@ -475,15 +488,25 @@ fn apply_locked(
                     }
                 }
                 if let Some(hw) = cur_hw {
-                    if state.hw_orig_mv < 2400 {
-                        if hw >= dev.fresh_vbat1_mv {
+                    if !(2400..=4500).contains(&state.hw_orig_mv) {
+                        if (2400..=4500).contains(&hw) && hw >= dev.fresh_vbat1_mv {
                             state.hw_orig_mv = hw;
                         } else if let Some(dt_orig) = resolve_factory_orig_mv(env, dev, state) {
                             state.hw_orig_mv = dt_orig;
                         }
-                        let _ = write_atomic(&env.state_file(), &state.serialize(), 0o644);
                     }
-                    if hw != term {
+                    let backup = if (2400..=4500).contains(&state.hw_orig_mv) {
+                        write_atomic(&env.state_file(), &state.serialize(), 0o644)
+                    } else {
+                        Err(format!(
+                            "invalid factory term voltage {} mV",
+                            state.hw_orig_mv
+                        ))
+                    };
+                    if let Err(e) = backup {
+                        state.degraded_reason = "missing_reliable_hw_orig_backup".to_string();
+                        append_log(env, &format!("Mode B error: gauge write skipped: {e}"), true);
+                    } else if hw != term {
                         match ko_adsp_write(env, term) {
                             Ok(rb) => {
                                 // Kernel write succeeded -> mark hw_dirty & persist immediately (before policy wait)
@@ -525,7 +548,9 @@ fn apply_locked(
                     thread::sleep(Duration::from_millis(500));
                 }
                 if !ov_ready {
-                    state.degraded_reason = "uv_apply_incomplete".to_string();
+                    if state.degraded_reason.is_empty() {
+                        state.degraded_reason = "uv_apply_incomplete".to_string();
+                    }
                     append_log(env, "Mode B warn: uv_apply did not reach expected votable count", true);
                 }
             }
@@ -552,7 +577,9 @@ fn apply_locked(
             append_log(env, &format!("super_ps policy warn: {}", e), false);
         }
     } else if state.policy_applied {
-        restore_super_ps_policy(env, state);
+        if let Err(e) = restore_super_ps_policy(env, state) {
+            append_log(env, &format!("super_ps policy restore warn: {e}"), false);
+        }
     }
 
     let _ = write_atomic(&env.state_file(), &state.serialize(), 0o644);
@@ -615,11 +642,15 @@ fn apply_factory_locked(
     unload_ko_if_loaded(env);
     let _ = clear_all_voltage_votables(&env.vot_dir);
     let _ = unbind_real_soc(env);
-    if state.policy_applied {
-        restore_super_ps_policy(env, state);
-    }
     state.active_mode = "factory".to_string();
     state.degraded_reason.clear();
+    if state.policy_applied {
+        if let Err(e) = restore_super_ps_policy(env, state) {
+            write_atomic(&env.state_file(), &state.serialize(), 0o644)
+                .map_err(|save_err| format!("{e}; save restore state failed: {save_err}"))?;
+            return Err(e);
+        }
+    }
     let _ = write_atomic(&env.state_file(), &state.serialize(), 0o644);
     append_log(env, "restored to factory state", true);
     Ok("factory".to_string())
@@ -692,7 +723,9 @@ pub fn cmd_uninstall(env: &SysEnv) -> Result<String, String> {
     let _ = clear_all_voltage_votables(&env.vot_dir);
     let _ = unbind_real_soc(env);
     if state.policy_applied {
-        restore_super_ps_policy(env, &mut state);
+        if let Err(e) = restore_super_ps_policy(env, &mut state) {
+            append_log(env, &format!("uninstall super_ps policy restore warn: {e}"), false);
+        }
     }
 
     let _ = fs::remove_file(&env.fcc_cache_file);
@@ -705,6 +738,7 @@ pub fn cmd_uninstall(env: &SysEnv) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PolicyOrigState;
     use std::time::SystemTime;
 
     fn mk_env(tag: &str, model: &str) -> SysEnv {
@@ -875,6 +909,67 @@ mod tests {
         assert!(!UserConfig::load(&env.config_file(), 2800).enabled);
         assert!(!RuntimeState::load(&env.state_file()).hw_dirty);
 
+        let _ = fs::remove_dir_all(env.mod_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn unknown_voltage_blocks_restore_unless_forced() {
+        let env = mk_env("unknown_voltage", "PJZ110");
+        let cfg = UserConfig {
+            enabled: true,
+            mode: UnlockMode::DeepCalib,
+            target_mv: 2800,
+            real_soc: false,
+            no_super_ps: false,
+        };
+        let initial_config = cfg.serialize();
+        write_atomic(&env.config_file(), &initial_config, 0o644).unwrap();
+        let state = RuntimeState {
+            hw_dirty: true,
+            hw_orig_mv: 3100,
+            hw_written_mv: 2540,
+            active_mode: "b".to_string(),
+            ..RuntimeState::default()
+        };
+        write_atomic(&env.state_file(), &state.serialize(), 0o644).unwrap();
+
+        assert_eq!(cmd_restore(&env, false).unwrap_err(), "vbat_unknown_for_hw_restore");
+        assert_eq!(fs::read_to_string(env.config_file()).unwrap(), initial_config);
+        assert_eq!(RuntimeState::load(&env.state_file()), state);
+
+        assert_eq!(cmd_restore(&env, true).unwrap(), "factory");
+        assert!(!UserConfig::load(&env.config_file(), 2800).enabled);
+        assert!(!RuntimeState::load(&env.state_file()).hw_dirty);
+        let _ = fs::remove_dir_all(env.mod_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn factory_restore_reports_policy_failure_and_saves_hardware_progress() {
+        let env = mk_env("policy_restore_failure", "PJZ110");
+        cmd_init_conf(&env).unwrap();
+        let config_before = fs::read_to_string(env.config_file()).unwrap();
+        let state = RuntimeState {
+            hw_dirty: true,
+            hw_orig_mv: 3100,
+            hw_written_mv: 2540,
+            policy_orig: PolicyOrigState::LegacyExisted,
+            policy_applied: true,
+            active_mode: "b".to_string(),
+            ..RuntimeState::default()
+        };
+        write_atomic(&env.state_file(), &state.serialize(), 0o644).unwrap();
+        fs::write(env.ps_batt_dir.join("voltage_now"), "3800000\n").unwrap();
+        fs::write(env.policy_backup_file(), "corrupt").unwrap();
+
+        assert!(cmd_restore(&env, false).is_err());
+        assert_eq!(fs::read_to_string(env.config_file()).unwrap(), config_before);
+        let state = RuntimeState::load(&env.state_file());
+        assert!(!state.hw_dirty);
+        assert_eq!(state.hw_written_mv, 0);
+        assert_eq!(state.active_mode, "factory");
+        assert!(state.policy_applied);
+        assert_eq!(state.policy_orig, PolicyOrigState::LegacyExisted);
+        assert_eq!(fs::read_to_string(env.policy_backup_file()).unwrap(), "corrupt");
         let _ = fs::remove_dir_all(env.mod_dir.parent().unwrap());
     }
 
